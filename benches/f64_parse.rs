@@ -3,6 +3,7 @@
 //! Compares:
 //! - std str::parse::<f64>()
 //! - fast-float2 (Eisel-Lemire)
+//! - serde_lexical (serde_json's vendored lexical, Huszagh)
 //! - f64_parse (unrounded scaling, Cox 2026)
 
 use divan::{Bencher, black_box};
@@ -77,6 +78,18 @@ macro_rules! bench_group {
                     let mut sum = 0.0f64;
                     for s in &data {
                         sum += black_box(fast_float2::parse::<f64, _>(s.as_bytes()).unwrap());
+                    }
+                    black_box(sum)
+                });
+            }
+
+            #[divan::bench]
+            fn serde_lexical(bencher: Bencher) {
+                let data = $data;
+                bencher.bench(|| {
+                    let mut sum = 0.0f64;
+                    for s in &data {
+                        sum += black_box(f64_parse::serde_lexical::parse_bytes(s.as_bytes()).unwrap());
                     }
                     black_box(sum)
                 });

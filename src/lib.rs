@@ -6,6 +6,7 @@
 // Reference implementation: https://github.com/rsc/fpfmt (Go, BSD-3-Clause)
 
 mod pow10tab;
+pub mod serde_lexical;
 
 use pow10tab::{POW10_MAX, POW10_MIN, POW10_TAB};
 
