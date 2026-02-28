@@ -1,0 +1,15 @@
+[package]
+name = "f64-parse"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[dev-dependencies]
+divan = "0.1"
+fast-float2 = "0.2"
+brotli = "8"
+
+[[bench]]
+name = "f64_parse"
+harness = false
