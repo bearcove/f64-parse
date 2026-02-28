@@ -82,7 +82,10 @@ fn uscale(x: u64, c: &Scaler) -> Unrounded {
         }
     }
 
-    Unrounded((hi >> c.s) | sticky)
+    // Guard against oversized shift (c.s could theoretically be >= 64 for
+    // extreme exponents near the table boundary)
+    let top = if c.s >= 64 { 0 } else { hi >> c.s };
+    Unrounded(top | sticky)
 }
 
 /// Pack mantissa m and exponent e into IEEE 754 f64 bits.
@@ -94,23 +97,24 @@ fn pack64(m: u64, e: i32) -> f64 {
         // Subnormal: exponent field is 0, mantissa encodes the value directly
         f64::from_bits(m)
     } else {
-        // Normal: strip implicit bit, encode biased exponent in bits 52..62
-        f64::from_bits((m & !(1u64 << 52)) | ((1075 + e) as u64) << 52)
+        let biased = 1075 + e;
+        if biased >= 2047 {
+            // Overflow → infinity
+            f64::INFINITY
+        } else {
+            // Normal: strip implicit bit, encode biased exponent in bits 52..62
+            f64::from_bits((m & !(1u64 << 52)) | (biased as u64) << 52)
+        }
     }
 }
 
 /// Convert `d * 10^p` to the nearest f64 (round-to-nearest-even).
 ///
-/// d must have at most 19 decimal digits. p is the power-of-10 exponent.
-/// Returns the correctly-rounded IEEE 754 double.
+/// d must be nonzero and have at most 19 decimal digits.
+/// p is the power-of-10 exponent, must be in table range.
 #[inline(always)]
-pub fn parse(d: u64, p: i32) -> f64 {
-    if d == 0 {
-        return 0.0;
-    }
-
-    let b = 64 - d.leading_zeros() as i32; // bit length of d
-    let lp = log2_pow10(p);
+fn convert(d: u64, p: i32, lp: i32) -> f64 {
+    let b = 64 - d.leading_zeros() as i32;
     let e = (1074i32).min(53 - b - lp);
     let u = uscale(d << (64 - b), &prescale(e - (64 - b), p, lp));
 
@@ -125,6 +129,18 @@ pub fn parse(d: u64, p: i32) -> f64 {
     let e = e - s;
 
     pack64(u.round(), -e)
+}
+
+/// Convert `d * 10^p` to the nearest f64 (round-to-nearest-even).
+///
+/// d must have at most 19 decimal digits. p is the power-of-10 exponent.
+/// Returns the correctly-rounded IEEE 754 double.
+#[inline(always)]
+pub fn parse(d: u64, p: i32) -> f64 {
+    if d == 0 {
+        return 0.0;
+    }
+    convert(d, p, log2_pow10(p))
 }
 
 /// Check if all 8 bytes in a u64 are ASCII digits.
@@ -163,12 +179,15 @@ fn try_read_u64(s: &[u8], i: usize) -> Option<u64> {
 /// Parse a decimal byte string into f64.
 ///
 /// Accepts: optional leading '-', digits, optional '.', optional 'e'/'E' exponent.
-/// Returns `None` on malformed input or inputs with >19 significant digits.
+/// Returns `None` on malformed input (no digits, trailing junk, bare 'e', etc.).
+///
+/// Handles arbitrarily long digit strings by tracking only the first 19 significant
+/// digits and adjusting the exponent for any excess. Leading zeros are skipped without
+/// counting toward the significant digit limit.
 pub fn parse_bytes(s: &[u8]) -> Option<f64> {
     let mut i = 0;
     let len = s.len();
 
-    // Optional sign
     let negative = if i < len && s[i] == b'-' {
         i += 1;
         true
@@ -176,112 +195,139 @@ pub fn parse_bytes(s: &[u8]) -> Option<f64> {
         false
     };
 
-    const MAX_DIGITS: usize = 19;
+    const MAX_SIG: usize = 19;
     let mut d: u64 = 0;
-    let mut nd: usize = 0;
-    let mut frac: i32 = 0;
-    let start = i;
+    let mut nd: usize = 0; // significant digits accumulated into d
+    let mut frac_digits: i32 = 0;
+    let mut dropped: i32 = 0;
+    let mut has_dot = false;
+    let mantissa_start = i;
 
-    // SWAR: parse 8 digits at a time from integer part
+    // Skip leading zeros
+    while i < len && s[i] == b'0' {
+        i += 1;
+    }
+
+    // Integer digits — fast SWAR path (common case: all digits fit in 19)
     while let Some(v) = try_read_u64(s, i) {
-        if !is_8digits(v) {
+        if !is_8digits(v) || nd + 8 > MAX_SIG {
             break;
         }
         d = d.wrapping_mul(1_0000_0000).wrapping_add(parse_8digits(v));
         i += 8;
         nd += 8;
     }
-
-    // Remaining integer digits one at a time
     while i < len && s[i].is_ascii_digit() {
-        d = d * 10 + (s[i] - b'0') as u64;
-        nd += 1;
+        if nd < MAX_SIG {
+            d = d * 10 + (s[i] - b'0') as u64;
+            nd += 1;
+        } else {
+            dropped += 1;
+        }
         i += 1;
     }
 
+    // Fractional part
     if i < len && s[i] == b'.' {
+        has_dot = true;
         i += 1;
+        let frac_start = i;
 
-        // SWAR: parse 8 digits at a time from fractional part
+        // Skip leading zeros after dot (only if no significant digits yet)
+        if nd == 0 {
+            while i < len && s[i] == b'0' {
+                i += 1;
+                frac_digits += 1;
+            }
+        }
+
+        // Fractional digits — SWAR
         while let Some(v) = try_read_u64(s, i) {
-            if !is_8digits(v) {
+            if !is_8digits(v) || nd + 8 > MAX_SIG {
                 break;
             }
             d = d.wrapping_mul(1_0000_0000).wrapping_add(parse_8digits(v));
             i += 8;
             nd += 8;
-            frac += 8;
+            frac_digits += 8;
+        }
+        while i < len && s[i].is_ascii_digit() {
+            if nd < MAX_SIG {
+                d = d * 10 + (s[i] - b'0') as u64;
+                nd += 1;
+                frac_digits += 1;
+            }
+            i += 1;
         }
 
-        // Remaining fractional digits one at a time
-        while i < len && s[i].is_ascii_digit() {
-            d = d * 10 + (s[i] - b'0') as u64;
-            nd += 1;
-            frac += 1;
-            i += 1;
+        if i == frac_start {
+            return None; // "1." — no digits after dot
         }
     }
 
-    if nd == 0 || nd > MAX_DIGITS {
+    // Must have seen at least one digit
+    if i == mantissa_start || (i == mantissa_start + 1 && has_dot) {
         return None;
     }
 
-    // Read exponent
-    let mut p: i32 = 0;
+    // Exponent
+    let mut exp: i32 = 0;
     if i < len && (s[i] == b'e' || s[i] == b'E') {
         i += 1;
-        let exp_sign: i32 = if i < len && s[i] == b'-' {
+        let exp_neg = if i < len && s[i] == b'-' {
             i += 1;
-            -1
-        } else if i < len && s[i] == b'+' {
-            i += 1;
-            1
+            true
         } else {
-            1
+            if i < len && s[i] == b'+' {
+                i += 1;
+            }
+            false
         };
 
-        if i >= len {
+        if i >= len || !s[i].is_ascii_digit() {
             return None;
         }
 
         let mut exp_val: i32 = 0;
-        let exp_start = i;
         while i < len && s[i].is_ascii_digit() {
-            exp_val = exp_val * 10 + (s[i] - b'0') as i32;
+            exp_val = exp_val.saturating_mul(10).saturating_add((s[i] - b'0') as i32);
+            if exp_val > 9999 {
+                exp_val = 9999;
+            }
             i += 1;
         }
-        if i == exp_start || i - exp_start > 4 {
-            return None;
-        }
-        p = exp_val * exp_sign;
+        exp = if exp_neg { -exp_val } else { exp_val };
     }
 
     if i != len {
         return None;
     }
 
-    if start == i && !negative {
-        return None;
-    }
-
-    let p = p - frac;
+    let p = exp - frac_digits + dropped;
 
     if d == 0 {
         return Some(if negative { -0.0 } else { 0.0 });
     }
 
-    if p > POW10_MAX + 19 {
+    // Exact integer fast path
+    if !has_dot && exp == 0 && d < (1u64 << 53) {
+        let result = d as f64;
+        return Some(if negative { -result } else { result });
+    }
+
+    if p > POW10_MAX {
         return Some(if negative {
             f64::NEG_INFINITY
         } else {
             f64::INFINITY
         });
     }
-    if p < POW10_MIN - 19 {
+    if p < POW10_MIN {
         return Some(if negative { -0.0 } else { 0.0 });
     }
 
-    let result = parse(d, p);
+    let lp = log2_pow10(p);
+    let result = convert(d, p, lp);
     Some(if negative { -result } else { result })
 }
 
@@ -301,14 +347,60 @@ mod tests {
             (b"-65.613616999999977", -65.613616999999977),
             (b"2.2250738585072014e-308", 2.2250738585072014e-308), // min normal
             (b"1.7976931348623157e308", f64::MAX),
+            // Exact integers
+            (b"0", 0.0),
+            (b"1", 1.0),
+            (b"42", 42.0),
+            (b"9007199254740992", 9007199254740992.0), // 2^53 exactly
+            // Leading zeros (should not be rejected)
+            (b"0.0000000000000000000001", 1e-22),
+            (b"00000000000000000000001.0", 1.0),
+            // Long digit strings (> 19 digits)
+            (b"10000000000000000000000.0", 1e22),
+            (b"0.00000000000000000000001", 1e-23),
+            (b"12345678901234567890.0", 12345678901234567890.0),
+            // Large exponents
+            (b"1e308", 1e308),
+            (b"1e309", f64::INFINITY),
+            (b"1e-400", 0.0),
+            (b"1e99999", f64::INFINITY),
+            (b"1e-99999", 0.0),
+            // Negative zero
+            (b"-0.0", -0.0_f64),
         ];
         for (input, expected) in cases {
-            let got = parse_bytes(input).unwrap();
+            let got = parse_bytes(input).unwrap_or_else(|| {
+                panic!(
+                    "parse_bytes({:?}) returned None, expected {expected:?}",
+                    std::str::from_utf8(input).unwrap()
+                )
+            });
             assert_eq!(
                 got.to_bits(),
                 expected.to_bits(),
                 "parse_bytes({:?}) = {got:?}, expected {expected:?}",
                 std::str::from_utf8(input).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid() {
+        let cases: &[&[u8]] = &[
+            b"",        // empty
+            b".",       // just dot
+            b"1.",      // no digits after dot
+            b"e5",      // no mantissa
+            b"1e",      // bare exponent
+            b"1e+",     // exponent sign but no digits
+            b"1.2.3",   // trailing junk
+            b"abc",     // not a number
+        ];
+        for input in cases {
+            assert!(
+                parse_bytes(input).is_none(),
+                "parse_bytes({:?}) should return None",
+                std::str::from_utf8(input).unwrap_or("<invalid utf8>")
             );
         }
     }

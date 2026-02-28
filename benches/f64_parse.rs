@@ -4,8 +4,6 @@
 //! - std str::parse::<f64>()
 //! - fast-float2 (Eisel-Lemire)
 //! - f64_parse (unrounded scaling, Cox 2026)
-//!
-//! Uses float strings extracted from canada.json (GeoJSON coordinates).
 
 use divan::{Bencher, black_box};
 use std::sync::LazyLock;
@@ -13,10 +11,6 @@ use std::sync::LazyLock;
 fn main() {
     divan::main();
 }
-
-// =============================================================================
-// Test data: extract float strings from canada.json
-// =============================================================================
 
 fn decompress(compressed: &[u8]) -> Vec<u8> {
     let mut decompressed = Vec::new();
@@ -57,77 +51,117 @@ static CANADA_FLOATS: LazyLock<Vec<String>> = LazyLock::new(|| {
     extract_float_strings(&json)
 });
 
-// =============================================================================
-// Benchmarks: parse all floats from canada.json
-// =============================================================================
+// Macro to avoid repeating the three-parser pattern for every benchmark group
+macro_rules! bench_group {
+    ($mod_name:ident, $data:expr $(, sample_size = $n:expr)?) => {
+        #[divan::bench_group $(( sample_size = $n ))?]
+        mod $mod_name {
+            use super::*;
 
-#[divan::bench_group]
-mod canada_floats {
-    use super::*;
-
-    #[divan::bench]
-    fn std_parse(bencher: Bencher) {
-        let floats = &*CANADA_FLOATS;
-        bencher.bench(|| {
-            let mut sum = 0.0f64;
-            for s in floats {
-                sum += black_box(s.parse::<f64>().unwrap());
+            #[divan::bench]
+            fn std_parse(bencher: Bencher) {
+                let data = $data;
+                bencher.bench(|| {
+                    let mut sum = 0.0f64;
+                    for s in &data {
+                        sum += black_box(s.parse::<f64>().unwrap());
+                    }
+                    black_box(sum)
+                });
             }
-            black_box(sum)
-        });
-    }
 
-    #[divan::bench]
-    fn fast_float2(bencher: Bencher) {
-        let floats = &*CANADA_FLOATS;
-        bencher.bench(|| {
-            let mut sum = 0.0f64;
-            for s in floats {
-                sum += black_box(fast_float2::parse::<f64, _>(s.as_bytes()).unwrap());
+            #[divan::bench]
+            fn fast_float2(bencher: Bencher) {
+                let data = $data;
+                bencher.bench(|| {
+                    let mut sum = 0.0f64;
+                    for s in &data {
+                        sum += black_box(fast_float2::parse::<f64, _>(s.as_bytes()).unwrap());
+                    }
+                    black_box(sum)
+                });
             }
-            black_box(sum)
-        });
-    }
 
-    #[divan::bench]
-    fn uscale(bencher: Bencher) {
-        let floats = &*CANADA_FLOATS;
-        bencher.bench(|| {
-            let mut sum = 0.0f64;
-            for s in floats {
-                sum += black_box(f64_parse::parse_bytes(s.as_bytes()).unwrap());
+            #[divan::bench]
+            fn uscale(bencher: Bencher) {
+                let data = $data;
+                bencher.bench(|| {
+                    let mut sum = 0.0f64;
+                    for s in &data {
+                        sum += black_box(f64_parse::parse_bytes(s.as_bytes()).unwrap());
+                    }
+                    black_box(sum)
+                });
             }
-            black_box(sum)
-        });
-    }
+        }
+    };
 }
 
-// =============================================================================
-// Benchmarks: single representative float
-// =============================================================================
+// ~111K floats from canada.json GeoJSON coordinates (16-17 significant digits each)
+bench_group!(canada, CANADA_FLOATS.clone());
 
-#[divan::bench_group(sample_size = 65536)]
-mod single_float {
-    use super::*;
+// Short numbers: 1-4 significant digits, common in JSON configs
+bench_group!(
+    short,
+    vec![
+        "0.0", "1.0", "3.14", "0.5", "100.0", "-1.5", "2.0", "0.01",
+        "99.9", "-0.1", "1e3", "5.5", "0.001", "42.0", "7.77", "-3.0",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect::<Vec<_>>(),
+    sample_size = 65536
+);
 
-    const SAMPLE: &str = "-65.613616999999977";
+// Small integers (exact representation, no dot or exponent)
+bench_group!(
+    integers,
+    (0..1000)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>(),
+    sample_size = 4096
+);
 
-    #[divan::bench]
-    fn std_parse(bencher: Bencher) {
-        bencher.bench(|| black_box(black_box(SAMPLE).parse::<f64>().unwrap()));
-    }
+// Numbers with many leading zeros after dot
+bench_group!(
+    leading_zeros,
+    vec![
+        "0.000001", "0.0000000001", "0.00000000000000001",
+        "0.00000000000000000001", "0.000000000000000000001",
+        "-0.000001", "-0.0000000001", "-0.00000000000000001",
+        "1.00000000000000001", "100.0000000000000001",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect::<Vec<_>>(),
+    sample_size = 65536
+);
 
-    #[divan::bench]
-    fn fast_float2(bencher: Bencher) {
-        bencher.bench(|| {
-            black_box(fast_float2::parse::<f64, _>(black_box(SAMPLE.as_bytes())).unwrap())
-        });
-    }
+// Scientific notation with large exponents
+bench_group!(
+    scientific,
+    vec![
+        "1e10", "1e100", "1e308", "1e-10", "1e-100", "1e-308",
+        "2.2250738585072014e-308", "1.7976931348623157e308",
+        "5e-324", "1.23456789e15", "-9.876e-200", "6.022e23",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect::<Vec<_>>(),
+    sample_size = 65536
+);
 
-    #[divan::bench]
-    fn uscale(bencher: Bencher) {
-        bencher.bench(|| {
-            black_box(f64_parse::parse_bytes(black_box(SAMPLE.as_bytes())).unwrap())
-        });
-    }
-}
+// Long digit strings (> 8 digits, exercises SWAR path)
+bench_group!(
+    long_mantissa,
+    vec![
+        "123456789.123456789", "-987654321.987654321",
+        "1234567890123456.0", "0.1234567890123456",
+        "99999999999999999.0", "10000000000000000.0",
+        "1.2345678901234568", "-6.5613616999999977e1",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect::<Vec<_>>(),
+    sample_size = 65536
+);
